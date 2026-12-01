@@ -54,6 +54,9 @@ the headline results:
   * A: standardize and PCA the 955 source-row updates (paper's Algorithm 1).
   * B: average each participant over all its rounds.
   * C: split in two with k-means and flag the smaller group only if the split is clear.
+* What X is: for each update, the change in the 'O' (or 'A') row of the final layer, local model
+  minus global model. That is 1,568 numbers per update, and rounds 10–200 × 5 updates gives 955
+  updates.
 * Why step B exists: our first version clustered single updates. Early updates are 6–12×
   larger than late ones, so it split early rounds from late ones and flagged 147 updates in a
   clean run. Averaging per participant removes that drift.
@@ -70,6 +73,11 @@ the headline results:
   correctly. That is the damage metric. The confusion matrix shows where lost images go.
 * Engineering win: the recorder keeps 1,568 numbers per update instead of saving every client
   model. That is about 900 MB → 5 MB per run.
+* What "the model" means at each step:
+  * each participant trains its own copy for one local epoch;
+  * the server's global model is the average of the 5 copies;
+  * only that global model is tested. Evaluation runs in eval mode, so batch norm uses its
+    stored statistics.
 
 **12: Experiment flow (pipeline)**
 * End to end:
@@ -94,12 +102,59 @@ the headline results:
   settings.
 
 **14: CNN model architecture**
-* 2 conv blocks (16 and 32 filters, batch norm, ReLU, max-pool) → 1,568 features → 62 outputs.
-  110,622 parameters.
-* Key link to the defense: `fc.weight[c]` is class c's row of 1,568 weights. That row is
-  exactly what the server inspects.
-* Training: SGD, lr 0.001, momentum 0.9, ×0.1 every 10 local epochs, batch 4.
-* These are the paper's Fashion-MNIST settings, deliberately not re-tuned, to stay comparable.
+
+*What the network is*
+* A small two-block convolutional network: the paper's Fashion-MNIST model, with the output
+  layer widened from 10 to 62 classes. Nothing else changed, because FEMNIST images are also
+  28×28 grayscale.
+* Layer by layer:
+
+  | Layer | Output shape | Parameters |
+  |---|---|---|
+  | Input | 1 × 28 × 28 | — |
+  | Conv 5×5, 16 filters (padding 2) + batch norm + ReLU | 16 × 28 × 28 | 416 + 32 |
+  | Max-pool 2×2 | 16 × 14 × 14 | — |
+  | Conv 5×5, 32 filters + batch norm + ReLU | 32 × 14 × 14 | 12,832 + 64 |
+  | Max-pool 2×2 | 32 × 7 × 7 | — |
+  | Flatten | 1,568 | — |
+  | Fully connected → 62 outputs | 62 class scores | 97,278 |
+
+* 110,622 parameters in total, a 0.45 MB file. **88% of them sit in the final layer**, and
+  that layer is where both the attack and the defense act.
+* No dropout and no data augmentation. Softmax is applied only at prediction time; training
+  uses cross-entropy loss.
+
+*Why the last layer matters*
+* Each class has its own row of 1,568 weights (`fc.weight[c]`). A class's score is that row
+  multiplied by the 1,568 image features.
+* Flipping 'O' to '0' mainly teaches the 'O' row to *stop* responding to O-shaped features, and
+  the '0' row to start. That is why the defense inspects only the source class's row.
+
+*How it is trained (per participant)*
+* SGD with learning rate 0.001, momentum 0.9 and batch size 4: one local epoch is about 367
+  update steps over ~1,468 images.
+* Each participant keeps its own optimizer between rounds, so its momentum and its
+  learning-rate schedule persist.
+* The learning rate drops ×0.1 after every 10 rounds that participant has trained. Participants
+  are picked about 20 times in 200 rounds (6 to 31 in the seed-3000 run), so most finish at
+  0.00001.
+* This decay is why late updates are 6–12× smaller than early ones, the drift the defense had to
+  correct for (slide 10).
+
+*How the global model is formed*
+* Every participant starts from the same initial weights θ₀ (seed 1).
+* Each round, the 5 selected models are averaged equally (FedAvg), including the batch-norm
+  running statistics. Everyone then receives the averaged model.
+* Settings are the paper's, deliberately not re-tuned for FEMNIST, to stay comparable.
+
+*How good the clean model is*
+* 86.04% ± 0.09% test accuracy over 10 clean runs. It learns fast: 57% after round 1, 81% by
+  round 10, 84.5% by round 50, then levels off.
+* Per class it is very uneven. Digits like '3' and '7' reach about 98%. The worst classes are
+  lowercase letters that look like other characters ('f', 'p', 's' around 22–28%). Lowercase
+  'o' is almost never predicted (0.8% recall), because 'O' and '0' absorb it.
+* That unevenness explains the starting points of the two tests: 'O' starts at 75% (it competes
+  with '0' and 'o') and 'A' at 92%.
 
 **15: Evaluation protocol: metrics and speed**
 * Small test classes limit precision. 'A' has 73 test images, so one image is 1.37 recall
@@ -111,6 +166,9 @@ the headline results:
   * one round takes 7.3 s and one full run 24 min.
 * The runtime explains the design: about 60 runs is why there are 3 runs per level rather than
   the paper's 10.
+* Prediction is cheap because the model is tiny: 110,622 parameters, 0.45 MB, CPU only.
+  Training is the expensive part: each round runs 5 × ~367 small SGD steps, then scores all
+  8,341 test images.
 
 **16: Results: Test 1, 'O' → '0'**
 * Recap: 'O' recall 75 → 7%; accuracy −1.9 pts at 50%.
@@ -144,6 +202,11 @@ the headline results:
     recognize in general, not only more h-like.
 
 **20: Sample analysis: confidently wrong, not uncertain**
+* Models shown: the final global models after round 200 (seed 3000) of three runs, namely
+  clean, O→0 at 50% malicious and A→h at 50%. Their overall test accuracy is 85.98%, 83.90% and
+  85.36%.
+* "Confidence" is the softmax probability the model gives each class. The 62 probabilities sum
+  to 100%.
 * Softmax output for one image across three models: top-1, the next 4, and the remaining 58
   classes.
 * Clean model: 87% 'O'. After the O→0 attack, the same image is 76% '0'.
@@ -153,6 +216,8 @@ the headline results:
   Confidence thresholds would not flag it.
 
 **21: Sample analysis: easy, hard and self-made test data**
+* Same three saved models as slide 20, tested without any re-training. The font set shows how
+  the model handles printed characters it was never trained on.
 * Test sets fixed before testing:
   * easy and hard split FEMNIST by whether a class has a look-alike (0/O/o, 1/I/l, 5/S/s…);
   * the self-made font set is 62 characters × 16 fonts × 2 sizes = 1,984 printed images,
