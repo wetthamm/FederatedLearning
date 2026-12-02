@@ -265,14 +265,14 @@ def final_full_test(model, data):
 
 def run_job(job):
     torch.set_num_threads(job.pop("threads", 1))
-    from femnist_hf import prepare
-    data = prepare(job.pop("cache"))
     out_dir = job.pop("out_dir")
     pair = PAIRS_ALL[job["pair"]]
     name = "{}_{}_{}_s{}".format(job["split"], job["pair"], job["defense"], job["seed"])
     path = os.path.join(out_dir, name)
     if os.path.exists(path + ".json"):
         return name + " (skipped, done)"
+    from femnist_hf import prepare
+    data = prepare(job.pop("cache"))
     model, hist, recall, conf, deltas, pca_log, all_deltas = run_experiment(
         data, job["split"], pair, job["defense"], job["seed"], job["theta"], num_rounds=job["rounds"],
         monitor_class=job.get("monitor_class"))
