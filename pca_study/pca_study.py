@@ -309,7 +309,7 @@ if __name__ == "__main__":
     if a.medium:
         s, t = a.medium.split("-", 1)
         PAIRS_ALL[a.medium] = (s, t)
-        if a.medium not in a.pair:
+        if a.medium not in a.pair and a.pair != ["none"]:  # attack runs only
             a.pair.append(a.medium)
 
     jobs = [dict(split=sp, pair=pr, defense=df, seed=sd, theta=a.theta, rounds=a.rounds, threads=a.threads,
