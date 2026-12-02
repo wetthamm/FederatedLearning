@@ -173,16 +173,20 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
 
     hist = {k: [] for k in ("round", "lr", "loss", "accuracy", "source_recall", "to_target", "excluded",
                             "silhouette", "seconds")}
-    recall_rows, deltas, pca_log = [], [], []
+    recall_rows, deltas, pca_log, all_deltas = [], [], [], []
     for r in range(num_rounds):
         t0 = time.perf_counter()
         lr = INITIAL_LR * (LR_DECAY ** r)
         client_models = []
-        global_row = model.state_dict()["fc2.weight"][watch].clone() if watch is not None else None
+        global_fc2 = model.state_dict()["fc2.weight"].clone()
+        global_row = global_fc2[watch] if watch is not None else None
         for cid in range(len(loaders)):
             local = copy.deepcopy(model)
             local_train(local, loaders[cid], epochs=LOCAL_EPOCHS, lr=lr)
             client_models.append(local)
+        if source is None:  # clean run: keep every class row for offline calibration
+            all_deltas.append(np.stack([(m.state_dict()["fc2.weight"] - global_fc2).numpy().astype(np.float16)
+                                        for m in client_models]))
         if watch is not None:
             deltas.append(np.stack([(m.state_dict()["fc2.weight"][watch] - global_row).numpy() for m in client_models]))
             stats = pca_rule(np.array(deltas), theta)
@@ -208,7 +212,7 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
                 split, pair and "{}->{}".format(*pair) or "clean", defense, seed, r + 1, acc,
                 " | source recall {:.1f}%".format(100 * recall[source]) if source is not None else "",
                 " | excluded {}".format(excluded) if excluded else ""))
-    return model, hist, np.array(recall_rows), conf, np.array(deltas), pca_log
+    return model, hist, np.array(recall_rows), conf, np.array(deltas), pca_log, np.array(all_deltas)
 
 
 def final_full_test(model, data):
@@ -230,12 +234,12 @@ def run_job(job):
     path = os.path.join(out_dir, name)
     if os.path.exists(path + ".json"):
         return name + " (skipped, done)"
-    model, hist, recall, conf, deltas, pca_log = run_experiment(
+    model, hist, recall, conf, deltas, pca_log, all_deltas = run_experiment(
         data, job["split"], pair, job["defense"], job["seed"], job["theta"], num_rounds=job["rounds"],
         monitor_class=job.get("monitor_class"))
     full = final_full_test(model, data)
     os.makedirs(out_dir, exist_ok=True)
-    np.savez_compressed(path + ".npz", recall_per_round=recall, final_confusion_quick=conf, deltas=deltas,
+    np.savez_compressed(path + ".npz", recall_per_round=recall, final_confusion_quick=conf, deltas=deltas, all_deltas=all_deltas,
                         final_confusion_full=full["confusion"] if full else np.zeros(0))
     if job.get("save_model"):
         torch.save(model.state_dict(), path + "_model.pt")

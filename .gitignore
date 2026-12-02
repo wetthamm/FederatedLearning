@@ -117,3 +117,7 @@ results/
 analysis/
 logs/
 *_models/
+
+# PCA study outputs (large caches / logs)
+data/pca_study/
+results_pca_phase*.log
