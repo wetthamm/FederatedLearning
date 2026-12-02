@@ -15,8 +15,12 @@ The federated learning setup matches BDS_Proj_Jh_Cha.ipynb:
 
 New in this study:
 
-* attack: label flipping. Malicious clients relabel every source-class image in their
-  1,000 training images as the target class;
+* attacks:
+  * label flipping: malicious clients relabel every source-class image in their 1,000
+    training images as the target class;
+  * the backdoor notebook's backdoor: 20% of the malicious clients' non-'A' images get a
+    2x2 corner trigger and the label 'A'. ASR is measured on the 4,946 triggered non-'A'
+    test images, as in that notebook;
 * defense: the PCA defense (Tolpegin et al., Algorithm 1) used online, at the server. Each
   round, before aggregation:
   1. take every client's update to the source class's output weights (the fc2 row,
@@ -55,7 +59,33 @@ INITIAL_LR = 0.04
 LR_DECAY = 0.985
 MALICIOUS_CLIENTS = [0, 1]
 LABELS = [str(i) for i in range(10)] + [chr(65 + i) for i in range(26)] + [chr(97 + i) for i in range(26)]
-PAIRS = {"none": None, "A-h": ("A", "h"), "O-0": ("O", "0")}  # medium pair added with --medium
+PAIRS = {"none": None, "A-h": ("A", "h"), "O-0": ("O", "0"), "backdoor": "backdoor"}  # medium pair added with --medium
+BACKDOOR_TARGET = 10   # 'A', as in the backdoor notebook
+POISON_RATE = 0.2
+
+
+def add_trigger(X):
+    """2x2 patch at the bottom-right, set to the normalized value 0.0 (mid-gray)."""
+    X = X.clone()
+    X[:, :, 26:28, 26:28] = 0.0
+    return X
+
+
+def backdoor_poison(X, Y, client_id, target=BACKDOOR_TARGET, rate=POISON_RATE):
+    """The notebook's PoisonedDataset: 20% of the client's non-target images get the trigger
+    and the target label; random.Random(42 + client_id) chooses them."""
+    cand = [i for i in range(len(Y)) if int(Y[i]) != target]
+    idx = sorted(random.Random(42 + client_id).sample(cand, int(len(cand) * rate)))
+    X, Y = X.clone(), Y.clone()
+    X[idx] = add_trigger(X[idx])
+    Y[idx] = target
+    return X, Y, len(idx)
+
+
+def triggered_test(X, Y, target=BACKDOOR_TARGET):
+    """The notebook's BackdoorTestDataset: every non-target test image, triggered, original label kept."""
+    keep = Y != target
+    return add_trigger(X[keep]), Y[keep]
 
 
 class FEMNIST_CNN(nn.Module):
@@ -140,12 +170,14 @@ def pca_rule(deltas, theta, min_rounds=1):
             "pc1_avg": [round(float(v), 4) for v in avg[:, 0]]}
 
 
-def load_split(data, split, source, target):
-    """Client loaders (malicious clients flipped) and the 5,000-image test loader."""
+def load_split(data, split, source, target, attack="flip"):
+    """Client loaders (malicious clients poisoned) and the 5,000-image test loader."""
     loaders, sizes = [], []
     for cid, (X, Y) in enumerate(data[split]):
         Y = Y.clone()
-        if source is not None and cid in MALICIOUS_CLIENTS:
+        if attack == "backdoor" and cid in MALICIOUS_CLIENTS:
+            X, Y, _ = backdoor_poison(X, Y, cid)
+        elif source is not None and cid in MALICIOUS_CLIENTS:
             Y[Y == source] = target
         loaders.append(DataLoader(TensorDataset(X, Y), batch_size=BATCH_SIZE, shuffle=True))
         sizes.append(len(Y))
@@ -155,15 +187,19 @@ def load_split(data, split, source, target):
 
 def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUNDS, rng_compat=True,
                    monitor_class=None, log=print):
-    """One federated run. pair: (source_char, target_char) or None (clean)."""
-    source = LABELS.index(pair[0]) if pair else None
-    target = LABELS.index(pair[1]) if pair else None
-    watch = source if source is not None else monitor_class  # class row the PCA monitor inspects
-    loaders, sizes, test_loader = load_split(data, split, source, target)
-    # rng_compat: the backdoor notebook also builds a second test loader each round (for ASR),
-    # which draws one number from torch's RNG. Doing the same keeps the random sequence, and
-    # so the clean runs, identical to that notebook.
-    asr_like_loader = DataLoader(TensorDataset(*data["test_quick"]), batch_size=BATCH_SIZE, shuffle=False)
+    """One federated run. pair: (source_char, target_char), "backdoor", or None (clean).
+
+    PCA watches the source class's output row for label flipping, the target class's row
+    ('A') for the backdoor, and monitor_class in clean runs."""
+    backdoor = pair == "backdoor"
+    source = LABELS.index(pair[0]) if (pair and not backdoor) else None
+    target = LABELS.index(pair[1]) if (pair and not backdoor) else None
+    watch = BACKDOOR_TARGET if backdoor else (source if source is not None else monitor_class)
+    loaders, sizes, test_loader = load_split(data, split, source, target, "backdoor" if backdoor else "flip")
+    # ASR on the triggered test set is measured every round in every run, as in the backdoor
+    # notebook. Building that loader also draws one number from torch's RNG, so doing the same
+    # keeps the random sequence identical to the notebook's runs.
+    asr_loader = DataLoader(TensorDataset(*triggered_test(*data["test_quick"])), batch_size=BATCH_SIZE, shuffle=False)
 
     set_seed(42)
     initial_state = copy.deepcopy(FEMNIST_CNN().state_dict())
@@ -171,7 +207,7 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
     model = FEMNIST_CNN()
     model.load_state_dict(copy.deepcopy(initial_state))
 
-    hist = {k: [] for k in ("round", "lr", "loss", "accuracy", "source_recall", "to_target", "excluded",
+    hist = {k: [] for k in ("round", "lr", "loss", "accuracy", "asr", "source_recall", "to_target", "excluded",
                             "silhouette", "seconds")}
     recall_rows, deltas, pca_log, all_deltas = [], [], [], []
     for r in range(num_rounds):
@@ -184,7 +220,7 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
             local = copy.deepcopy(model)
             local_train(local, loaders[cid], epochs=LOCAL_EPOCHS, lr=lr)
             client_models.append(local)
-        if source is None:  # clean run: keep every class row for offline calibration
+        if pair is None:  # clean run: keep every class row for offline calibration
             all_deltas.append(np.stack([(m.state_dict()["fc2.weight"] - global_fc2).numpy().astype(np.float16)
                                         for m in client_models]))
         if watch is not None:
@@ -196,11 +232,12 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
         model = fedavg(model, [client_models[i] for i in keep], [sizes[i] for i in keep])
 
         loss, acc, conf = evaluate(model, test_loader)
-        if rng_compat:
-            iter(asr_like_loader)
+        _, _, asr_conf = evaluate(model, asr_loader)
+        asr = 100.0 * asr_conf[:, BACKDOOR_TARGET].sum() / asr_conf.sum()
         with np.errstate(divide="ignore", invalid="ignore"):
             recall = np.nan_to_num(np.diag(conf) / conf.sum(1))
         hist["round"].append(r + 1); hist["lr"].append(lr); hist["loss"].append(loss); hist["accuracy"].append(acc)
+        hist["asr"].append(asr)
         hist["source_recall"].append(100 * recall[source] if source is not None else None)
         hist["to_target"].append(100 * conf[source, target] / conf[source].sum() if source is not None else None)
         hist["excluded"].append(excluded)
@@ -208,8 +245,8 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
         hist["seconds"].append(time.perf_counter() - t0)
         recall_rows.append(recall)
         if (r + 1) % 10 == 0 or r == 0:
-            log("{} {} {} seed {} | round {:2d} | acc {:.2f}%{}{}".format(
-                split, pair and "{}->{}".format(*pair) or "clean", defense, seed, r + 1, acc,
+            log("{} {} {} seed {} | round {:2d} | acc {:.2f}% | ASR {:.2f}%{}{}".format(
+                split, "backdoor" if backdoor else (pair and "{}->{}".format(*pair) or "clean"), defense, seed, r + 1, acc, asr,
                 " | source recall {:.1f}%".format(100 * recall[source]) if source is not None else "",
                 " | excluded {}".format(excluded) if excluded else ""))
     return model, hist, np.array(recall_rows), conf, np.array(deltas), pca_log, np.array(all_deltas)
@@ -221,7 +258,9 @@ def final_full_test(model, data):
     X, Y = data["test_full"]
     loader = DataLoader(TensorDataset(X, Y), batch_size=1000, shuffle=False)
     loss, acc, conf = evaluate(model, loader)
-    return {"loss": loss, "accuracy": acc, "confusion": conf}
+    _, _, asr_conf = evaluate(model, DataLoader(TensorDataset(*triggered_test(X, Y)), batch_size=1000, shuffle=False))
+    return {"loss": loss, "accuracy": acc, "confusion": conf,
+            "asr": 100.0 * asr_conf[:, BACKDOOR_TARGET].sum() / asr_conf.sum()}
 
 
 def run_job(job):
