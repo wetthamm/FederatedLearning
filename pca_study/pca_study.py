@@ -1,0 +1,284 @@
+"""
+PCA defense against label flipping, using the backdoor experiment's federated setup.
+
+The federated learning setup matches BDS_Proj_Jh_Cha.ipynb:
+
+* 10 clients, all 10 train every round, 70 rounds;
+* FEMNIST_CNN: conv 3x3 (32 filters), conv 3x3 (64), each followed by ReLU and a 2x2
+  max-pool, then FC 3136 -> 128 -> 62;
+* local training: 3 epochs, batch 32, plain SGD (momentum 0) with
+  lr = 0.04 * 0.985^round and a fresh optimizer every round;
+* aggregation: FedAvg weighted by client size;
+* malicious clients: 0 and 1 (20%);
+* ``set_seed(seed)`` at the start of every run, and every run starts from the same initial
+  weights (seed 42).
+
+New in this study:
+
+* attack: label flipping. Malicious clients relabel every source-class image in their
+  1,000 training images as the target class;
+* defense: the PCA defense (Tolpegin et al., Algorithm 1) used online, at the server. Each
+  round, before aggregation:
+  1. take every client's update to the source class's output weights (the fc2 row,
+     128 numbers);
+  2. standardize all updates seen so far and project them onto 2 principal components;
+  3. average each client's PC 1 over its rounds;
+  4. split the 10 averages in two with k-means;
+  5. if the split is clear (silhouette >= theta) and the smaller group is a minority,
+     leave that group out of FedAvg this round.
+  The server is assumed to know the source class, as in the paper;
+* monitoring: the same PCA statistics are recorded in every run, including runs with the
+  defense off. This shows the signal is there, and calibrates theta on clean runs.
+
+Usage:
+    python3 pca_study/pca_study.py --split non_iid iid --pair none A-h O-0 --defense none pca \\
+        --seeds 42 43 44 --theta 0.80 --jobs 4 --out results_pca
+"""
+import argparse
+import copy
+import json
+import multiprocessing
+import os
+import random
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, TensorDataset
+
+NUM_ROUNDS = 70
+LOCAL_EPOCHS = 3
+BATCH_SIZE = 32
+INITIAL_LR = 0.04
+LR_DECAY = 0.985
+MALICIOUS_CLIENTS = [0, 1]
+LABELS = [str(i) for i in range(10)] + [chr(65 + i) for i in range(26)] + [chr(97 + i) for i in range(26)]
+PAIRS = {"none": None, "A-h": ("A", "h"), "O-0": ("O", "0")}  # medium pair added with --medium
+
+
+class FEMNIST_CNN(nn.Module):
+    def __init__(self, num_classes=62):
+        super(FEMNIST_CNN, self).__init__()
+        self.conv1 = nn.Conv2d(in_channels=1, out_channels=32, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(in_channels=32, out_channels=64, kernel_size=3, padding=1)
+        self.pool = nn.MaxPool2d(2, 2)
+        self.fc1 = nn.Linear(64 * 7 * 7, 128)
+        self.fc2 = nn.Linear(128, num_classes)
+
+    def forward(self, x):
+        x = self.pool(F.relu(self.conv1(x)))
+        x = self.pool(F.relu(self.conv2(x)))
+        x = torch.flatten(x, start_dim=1)
+        x = F.relu(self.fc1(x))
+        return self.fc2(x)
+
+
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def local_train(model, train_loader, epochs=LOCAL_EPOCHS, lr=INITIAL_LR, momentum=0):
+    model.train()
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=momentum)
+    total_loss = 0.0
+    for _ in range(epochs):
+        for images, labels in train_loader:
+            optimizer.zero_grad()
+            loss = criterion(model(images), labels)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+    return total_loss / (epochs * len(train_loader))
+
+
+def fedavg(global_model, client_models, client_sizes):
+    total = sum(client_sizes)
+    weights = copy.deepcopy(global_model.state_dict())
+    states = [m.state_dict() for m in client_models]
+    for key in weights.keys():
+        weights[key] = sum(states[i][key] * (client_sizes[i] / total) for i in range(len(client_models)))
+    global_model.load_state_dict(weights)
+    return global_model
+
+
+@torch.no_grad()
+def evaluate(model, loader, num_classes=62):
+    """Loss, accuracy and the confusion matrix (rows = true class)."""
+    model.eval()
+    criterion = nn.CrossEntropyLoss()
+    total_loss, conf = 0.0, np.zeros((num_classes, num_classes), dtype=np.int64)
+    for images, labels in loader:
+        out = model(images)
+        total_loss += criterion(out, labels).item() * labels.size(0)
+        np.add.at(conf, (labels.numpy(), out.argmax(1).numpy()), 1)
+    n = conf.sum()
+    return total_loss / n, 100.0 * np.trace(conf) / n, conf
+
+
+def pca_rule(deltas, theta, min_rounds=1):
+    """deltas: (rounds, clients, 128) source-row updates so far. Returns stats and flagged ids."""
+    from sklearn.cluster import KMeans
+    from sklearn.decomposition import PCA
+    from sklearn.metrics import silhouette_score
+    from sklearn.preprocessing import StandardScaler
+    r, k, d = deltas.shape
+    X = deltas.reshape(r * k, d)
+    pc1 = PCA(n_components=2).fit_transform(StandardScaler().fit_transform(X))[:, 0].reshape(r, k)
+    avg = pc1.mean(0).reshape(-1, 1)
+    labels = KMeans(n_clusters=2, n_init=10, random_state=0).fit(avg).labels_
+    counts = np.bincount(labels, minlength=2)
+    sil = float(silhouette_score(avg, labels)) if counts.min() > 0 else 0.0
+    small = int(np.argmin(counts))
+    act = r >= min_rounds and sil >= theta and counts[small] < k / 2
+    flagged = [int(c) for c in np.where(labels == small)[0]] if act else []
+    return {"silhouette": round(sil, 4), "acted": bool(act), "flagged": flagged,
+            "pc1_avg": [round(float(v), 4) for v in avg[:, 0]]}
+
+
+def load_split(data, split, source, target):
+    """Client loaders (malicious clients flipped) and the 5,000-image test loader."""
+    loaders, sizes = [], []
+    for cid, (X, Y) in enumerate(data[split]):
+        Y = Y.clone()
+        if source is not None and cid in MALICIOUS_CLIENTS:
+            Y[Y == source] = target
+        loaders.append(DataLoader(TensorDataset(X, Y), batch_size=BATCH_SIZE, shuffle=True))
+        sizes.append(len(Y))
+    test_loader = DataLoader(TensorDataset(*data["test_quick"]), batch_size=BATCH_SIZE, shuffle=False)
+    return loaders, sizes, test_loader
+
+
+def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUNDS, rng_compat=True,
+                   monitor_class=None, log=print):
+    """One federated run. pair: (source_char, target_char) or None (clean)."""
+    source = LABELS.index(pair[0]) if pair else None
+    target = LABELS.index(pair[1]) if pair else None
+    watch = source if source is not None else monitor_class  # class row the PCA monitor inspects
+    loaders, sizes, test_loader = load_split(data, split, source, target)
+    # rng_compat: the backdoor notebook also builds a second test loader each round (for ASR),
+    # which draws one number from torch's RNG. Doing the same keeps the random sequence, and
+    # so the clean runs, identical to that notebook.
+    asr_like_loader = DataLoader(TensorDataset(*data["test_quick"]), batch_size=BATCH_SIZE, shuffle=False)
+
+    set_seed(42)
+    initial_state = copy.deepcopy(FEMNIST_CNN().state_dict())
+    set_seed(seed)
+    model = FEMNIST_CNN()
+    model.load_state_dict(copy.deepcopy(initial_state))
+
+    hist = {k: [] for k in ("round", "lr", "loss", "accuracy", "source_recall", "to_target", "excluded",
+                            "silhouette", "seconds")}
+    recall_rows, deltas, pca_log = [], [], []
+    for r in range(num_rounds):
+        t0 = time.perf_counter()
+        lr = INITIAL_LR * (LR_DECAY ** r)
+        client_models = []
+        global_row = model.state_dict()["fc2.weight"][watch].clone() if watch is not None else None
+        for cid in range(len(loaders)):
+            local = copy.deepcopy(model)
+            local_train(local, loaders[cid], epochs=LOCAL_EPOCHS, lr=lr)
+            client_models.append(local)
+        if watch is not None:
+            deltas.append(np.stack([(m.state_dict()["fc2.weight"][watch] - global_row).numpy() for m in client_models]))
+            stats = pca_rule(np.array(deltas), theta)
+            pca_log.append(stats)
+        excluded = stats["flagged"] if (defense == "pca" and watch is not None) else []
+        keep = [i for i in range(len(client_models)) if i not in excluded]
+        model = fedavg(model, [client_models[i] for i in keep], [sizes[i] for i in keep])
+
+        loss, acc, conf = evaluate(model, test_loader)
+        if rng_compat:
+            iter(asr_like_loader)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            recall = np.nan_to_num(np.diag(conf) / conf.sum(1))
+        hist["round"].append(r + 1); hist["lr"].append(lr); hist["loss"].append(loss); hist["accuracy"].append(acc)
+        hist["source_recall"].append(100 * recall[source] if source is not None else None)
+        hist["to_target"].append(100 * conf[source, target] / conf[source].sum() if source is not None else None)
+        hist["excluded"].append(excluded)
+        hist["silhouette"].append(pca_log[-1]["silhouette"] if pca_log else None)
+        hist["seconds"].append(time.perf_counter() - t0)
+        recall_rows.append(recall)
+        if (r + 1) % 10 == 0 or r == 0:
+            log("{} {} {} seed {} | round {:2d} | acc {:.2f}%{}{}".format(
+                split, pair and "{}->{}".format(*pair) or "clean", defense, seed, r + 1, acc,
+                " | source recall {:.1f}%".format(100 * recall[source]) if source is not None else "",
+                " | excluded {}".format(excluded) if excluded else ""))
+    return model, hist, np.array(recall_rows), conf, np.array(deltas), pca_log
+
+
+def final_full_test(model, data):
+    if "test_full" not in data:
+        return None
+    X, Y = data["test_full"]
+    loader = DataLoader(TensorDataset(X, Y), batch_size=1000, shuffle=False)
+    loss, acc, conf = evaluate(model, loader)
+    return {"loss": loss, "accuracy": acc, "confusion": conf}
+
+
+def run_job(job):
+    torch.set_num_threads(job.pop("threads", 1))
+    from femnist_hf import prepare
+    data = prepare(job.pop("cache"))
+    out_dir = job.pop("out_dir")
+    pair = PAIRS_ALL[job["pair"]]
+    name = "{}_{}_{}_s{}".format(job["split"], job["pair"], job["defense"], job["seed"])
+    path = os.path.join(out_dir, name)
+    if os.path.exists(path + ".json"):
+        return name + " (skipped, done)"
+    model, hist, recall, conf, deltas, pca_log = run_experiment(
+        data, job["split"], pair, job["defense"], job["seed"], job["theta"], num_rounds=job["rounds"],
+        monitor_class=job.get("monitor_class"))
+    full = final_full_test(model, data)
+    os.makedirs(out_dir, exist_ok=True)
+    np.savez_compressed(path + ".npz", recall_per_round=recall, final_confusion_quick=conf, deltas=deltas,
+                        final_confusion_full=full["confusion"] if full else np.zeros(0))
+    if job.get("save_model"):
+        torch.save(model.state_dict(), path + "_model.pt")
+    json.dump({"job": job, "malicious": MALICIOUS_CLIENTS if pair else [], "history": hist, "pca": pca_log,
+               "full_test": {k: v for k, v in full.items() if k != "confusion"} if full else None},
+              open(path + ".json", "w"))
+    return name
+
+
+PAIRS_ALL = dict(PAIRS)
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--split", nargs="+", default=["non_iid", "iid"], choices=["non_iid", "iid"])
+    p.add_argument("--pair", nargs="+", default=["none", "A-h", "O-0"])
+    p.add_argument("--medium", default=None, help="medium pair as SRC-TGT, e.g. S-5 (added to the pair list)")
+    p.add_argument("--defense", nargs="+", default=["none", "pca"], choices=["none", "pca"])
+    p.add_argument("--seeds", nargs="+", type=int, default=[42])
+    p.add_argument("--theta", type=float, default=0.80)
+    p.add_argument("--rounds", type=int, default=NUM_ROUNDS)
+    p.add_argument("--monitor-class", default="O", help="class row the PCA monitor watches in clean runs")
+    p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--threads", type=int, default=1)
+    p.add_argument("--cache", default=os.environ.get("PCA_STUDY_CACHE", "data/pca_study/femnist_hf.pt"))
+    p.add_argument("--out", default="results_pca")
+    p.add_argument("--save-model", action="store_true")
+    a = p.parse_args()
+    if a.medium:
+        s, t = a.medium.split("-", 1)
+        PAIRS_ALL[a.medium] = (s, t)
+        if a.medium not in a.pair:
+            a.pair.append(a.medium)
+
+    jobs = [dict(split=sp, pair=pr, defense=df, seed=sd, theta=a.theta, rounds=a.rounds, threads=a.threads,
+                 cache=a.cache, out_dir=a.out, save_model=a.save_model,
+                 monitor_class=LABELS.index(a.monitor_class) if pr == "none" else None)
+            for sp in a.split for pr in a.pair for df in a.defense for sd in a.seeds]
+    print("Running", len(jobs), "runs,", a.jobs, "in parallel")
+    if a.jobs <= 1:
+        for j in jobs:
+            print("finished", run_job(j))
+    else:
+        ctx = multiprocessing.get_context("fork")
+        with ctx.Pool(a.jobs, maxtasksperchild=1) as pool:
+            for name in pool.imap_unordered(run_job, jobs):
+                print("finished", name, flush=True)
