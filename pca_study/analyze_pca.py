@@ -40,6 +40,21 @@ def load(res, split, pair, defense, seed):
     return d
 
 
+def clean_asr_full(res, split, seed, cache="data/pca_study/femnist_hf.pt"):
+    """Clean runs made before ASR tracking: compute ASR on the full test split from the saved model."""
+    import torch
+    from torch.utils.data import DataLoader, TensorDataset
+    from pca_study import FEMNIST_CNN, triggered_test, evaluate, BACKDOOR_TARGET
+    mp = os.path.join(res, "{}_none_none_s{}_model.pt".format(split, seed))
+    if not os.path.exists(mp):
+        return None
+    m = FEMNIST_CNN()
+    m.load_state_dict(torch.load(mp))
+    data = torch.load(cache)
+    _, _, c = evaluate(m, DataLoader(TensorDataset(*triggered_test(*data["test_full"])), batch_size=1000))
+    return 100.0 * c[:, BACKDOOR_TARGET].sum() / c.sum()
+
+
 def recall_full(d, src):
     c = d["conf_full"][src]
     return 100.0 * c[src] / c.sum()
@@ -91,7 +106,8 @@ def main():
             fa = clean_false_alarms(a.res, split, seed, a.theta)
             rows.append({"split": split_name, "seed": seed, "attack": "None (clean)", "defense": "none",
                          "acc_quick": clean["history"]["accuracy"][-1], "acc_full": clean["full_test"]["accuracy"],
-                         "source_recall_full": None, "to_target_full": None, "asr_full": clean["full_test"].get("asr"),
+                         "source_recall_full": None, "to_target_full": None,
+                         "asr_full": clean["full_test"].get("asr", clean_asr_full(a.res, split, seed)),
                          "clean_pca_false_alarm_rounds": fa})
             for pair, name in ATTACKS:
                 for defense in ("none", "pca"):
