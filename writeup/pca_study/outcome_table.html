@@ -1,0 +1,33 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#fff;font-family:Inter,Aptos,sans-serif;color:#051E39}
+.wrap{width:1480px;padding:34px 40px 26px}
+h1{font-size:28px;margin:0 0 6px;font-weight:700}
+.rule{width:90px;height:5px;background:#B39051;margin:10px 0 12px}
+.sub{font-size:15px;color:#526579;margin-bottom:20px}
+table{border-collapse:separate;border-spacing:6px;width:100%}
+th.grp{background:#051E39;color:#fff;font-size:16px;padding:9px;border-radius:6px}
+th.col{font-size:13px;color:#526579;font-weight:600;padding:2px 4px 6px;text-transform:uppercase;letter-spacing:.04em}
+th.rowh{text-align:left;padding:10px 12px;background:#F4F6F8;border-left:5px solid #8F713D;border-radius:6px;width:250px;vertical-align:middle}
+.tag{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#8F713D}
+.tag.bd{color:#051E39}
+.an{font-size:18px;font-weight:700;margin:2px 0 3px;font-feature-settings:'zero' 1}
+.m{font-size:12px;color:#526579;font-weight:400}
+td{border-radius:8px;padding:11px 10px;text-align:center;vertical-align:middle;width:180px}
+.w{font-size:15px;font-weight:700} .v{font-size:22px;font-weight:700;margin:3px 0 1px;color:#051E39} .s{font-size:12px;color:#3D4A5C}
+.red{background:#F8DEDB} .red .w{color:#9B2C22}
+.yellow{background:#FBEFC8} .yellow .w{color:#7A5800}
+.green{background:#DCEFE3} .green .w{color:#1E6B45}
+.legend{display:flex;gap:26px;margin-top:16px;font-size:13px;color:#3D4A5C;align-items:center;flex-wrap:wrap}
+.sw{display:inline-block;width:16px;height:16px;border-radius:4px;vertical-align:-3px;margin-right:7px}
+.foot{font-size:12px;color:#687787;margin-top:10px}
+</style></head><body><div class="wrap">
+<h1>PCA defense outcomes by attack and data split</h1><div class="rule"></div>
+<div class="sub">Mean over 3 seeds (42, 43, 44) · 10 clients, 2 malicious · 70 rounds · full 164,296-image test split</div>
+<table><tr><th></th><th class="grp" colspan="3">IID clients</th><th class="grp" colspan="3">Non-IID clients (writer-based)</th></tr>
+<tr><th></th><th class="col">No defense</th><th class="col">PCA per round</th><th class="col">PCA sticky</th><th class="col">No defense</th><th class="col">PCA per round</th><th class="col">PCA sticky</th></tr>
+<tr><th class="rowh"><span class="tag">Easy</span><div class="an">Label flip ‘A’ → ‘h’</div><div class="m">‘A’ recall · clean 79.5% / 81.9%</div></th><td class="red"><div class="w">Attack succeeds</div><div class="v">69.1%</div><div class="s">−10.3 pts vs clean</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">69.1%</div><div class="s">no recovery</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">69.1%</div><div class="s">no recovery</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">68.2%</div><div class="s">−13.7 pts vs clean</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">68.3%</div><div class="s">no recovery</div></td><td class="yellow"><div class="w">Mixed</div><div class="v">76.9%</div><div class="s">64% of loss recovered</div></td></tr><tr><th class="rowh"><span class="tag">Medium</span><div class="an">Label flip ‘D’ → ‘0’</div><div class="m">‘D’ recall · clean 63.2% / 65.8%</div></th><td class="red"><div class="w">Attack succeeds</div><div class="v">52.9%</div><div class="s">−10.3 pts vs clean</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">52.9%</div><div class="s">no recovery</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">52.9%</div><div class="s">no recovery</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">51.9%</div><div class="s">−13.9 pts vs clean</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">51.9%</div><div class="s">no recovery</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">51.9%</div><div class="s">no recovery</div></td></tr><tr><th class="rowh"><span class="tag">Hard</span><div class="an">Label flip ‘O’ → ‘0’</div><div class="m">‘O’ recall · clean 68.9% / 73.9%</div></th><td class="red"><div class="w">Attack succeeds</div><div class="v">50.3%</div><div class="s">−18.6 pts vs clean</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">50.7%</div><div class="s">no recovery</div></td><td class="green"><div class="w">Defense succeeds</div><div class="v">71.6%</div><div class="s">full recovery</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">53.8%</div><div class="s">−20.1 pts vs clean</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">53.7%</div><div class="s">no recovery</div></td><td class="green"><div class="w">Defense succeeds</div><div class="v">71.8%</div><div class="s">90% of loss recovered</div></td></tr><tr><th class="rowh"><span class="tag bd">Backdoor</span><div class="an">Trigger → ‘A’</div><div class="m">attack success rate · clean 0.16% / 0.16%</div></th><td class="red"><div class="w">Attack succeeds</div><div class="v">94.48% ASR</div><div class="s">up from 0.16%</div></td><td class="green"><div class="w">Defense succeeds</div><div class="v">0.18% ASR</div><div class="s">back to clean level</div></td><td class="green"><div class="w">Defense succeeds</div><div class="v">0.18% ASR</div><div class="s">back to clean level</div></td><td class="red"><div class="w">Attack succeeds</div><div class="v">93.95% ASR</div><div class="s">up from 0.16%</div></td><td class="green"><div class="w">Defense succeeds</div><div class="v">0.14% ASR</div><div class="s">back to clean level</div></td><td class="green"><div class="w">Defense succeeds</div><div class="v">0.14% ASR</div><div class="s">back to clean level</div></td></tr></table>
+<div class="legend"><span><span class="sw" style="background:#F8DEDB;border:1px solid #9B2C22"></span><b style="color:#9B2C22">Attack succeeds</b> — defense undoes &lt;20% of the damage</span>
+<span><span class="sw" style="background:#FBEFC8;border:1px solid #7A5800"></span><b style="color:#7A5800">Mixed</b> — undoes 20–80%</span>
+<span><span class="sw" style="background:#DCEFE3;border:1px solid #1E6B45"></span><b style="color:#1E6B45">Defense succeeds</b> — undoes ≥80% (recall or ASR back to the clean level)</span></div>
+<div class="foot">Damage = drop in the attacked letter’s recall (label flips) or rise in attack success rate (backdoor) relative to the clean run. “PCA sticky” keeps a flagged client out for the rest of training. No honest client was flagged in any run.</div>
+</div></body></html>
