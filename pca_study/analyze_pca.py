@@ -139,8 +139,37 @@ def main():
             r.get("honest_client_rounds_excluded", "—") if r["defense"] != "none" else "—"))
     open(os.path.join(a.out, "summary_table.md"), "w").write("\n".join(lines) + "\n")
     print("\n".join(lines))
+    mean_table(a, rows)
 
     charts(a, rows)
+
+
+def agg(rows, split_name, attack, defense, key):
+    v = [r[key] for r in rows if r["split"] == split_name and r["attack"] == attack and r["defense"] == defense
+         and r.get(key) is not None]
+    return (float(np.mean(v)), float(np.std(v)), len(v)) if v else (np.nan, np.nan, 0)
+
+
+def mean_table(a, rows):
+    """Mean ± std over seeds for every split / attack / defense."""
+    f = lambda m, sd, n=1: "—" if np.isnan(m) else ("{:.%df} ± {:.%df}" % (n, n)).format(m, sd)
+    lines = ["| Split | Attack | Defense | Seeds | Clean acc. (full test) | Source recall | ASR | Seeds with attackers flagged | Honest client-rounds excluded |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for _, split_name in SPLITS:
+        for attack in ["None (clean)"] + [n for _, n in ATTACKS]:
+            for defense in ("none", "pca", "pca_sticky"):
+                sel = [r for r in rows if r["split"] == split_name and r["attack"] == attack and r["defense"] == defense]
+                if not sel:
+                    continue
+                acc, rec, asr = (agg(rows, split_name, attack, defense, k) for k in ("acc_full", "source_recall_full", "asr_full"))
+                flagged = sum(1 for r in sel if r.get("first_round_both_excluded"))
+                lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+                    split_name, attack, {"pca": "PCA (per round)", "pca_sticky": "PCA (sticky)"}.get(defense, "none"), len(sel),
+                    f(*acc[:2], n=2), f(*rec[:2]), f(*asr[:2], n=2),
+                    "—" if defense == "none" else "{}/{}".format(flagged, len(sel)),
+                    "—" if defense == "none" else sum(r.get("honest_client_rounds_excluded", 0) for r in sel)))
+    open(os.path.join(a.out, "summary_mean.md"), "w").write("\n".join(lines) + "\n")
+    print("\n".join(lines))
 
 
 def charts(a, rows):
@@ -157,22 +186,24 @@ def charts(a, rows):
     for ax, (split, split_name) in zip(axes, SPLITS):
         x = np.arange(3)
         vals = {k: [] for k in ("clean", "none", "pca", "pca_sticky")}
-        for pair, _ in ATTACKS[:3]:
+        errs = {k: [] for k in vals}
+        for pair, name in ATTACKS[:3]:
             for k in ("none", "pca", "pca_sticky"):
-                r = next((r for r in rows if r["split"] == split_name and r["seed"] == seed and r["attack"].startswith("Label") and pair[0] + "→" in r["attack"] and r["defense"] == k), None)
-                vals[k].append(r["source_recall_full"] if r else np.nan)
-                if k == "none":
-                    vals["clean"].append(r["clean_source_recall_full"] if r else np.nan)
+                m, sd, _ = agg(rows, split_name, name, k, "source_recall_full")
+                vals[k].append(m); errs[k].append(sd)
+            m, sd, _ = agg(rows, split_name, name, "none", "clean_source_recall_full")
+            vals["clean"].append(m); errs["clean"].append(sd)
         for i, (k, col, lab) in enumerate([("clean", GRAY, "No attack"), ("none", GOLD, "Attack, no defense"),
                                            ("pca", "#4C6A8C", "Attack + PCA (per round)"), ("pca_sticky", NAVY, "Attack + PCA (sticky)")]):
-            ax.bar(x + (i - 1.5) * 0.21, vals[k], 0.19, color=col, label=lab)
-            for xx, v in zip(x + (i - 1.5) * 0.21, vals[k]):
+            ax.bar(x + (i - 1.5) * 0.21, vals[k], 0.19, color=col, label=lab,
+                   yerr=errs[k] if len(a.seeds) > 1 else None, error_kw={"ecolor": "#9AA5B4", "capsize": 2, "lw": 1})
+            for xx, v, e in zip(x + (i - 1.5) * 0.21, vals[k], errs[k]):
                 if not np.isnan(v):
-                    ax.text(xx, v + 1.2, "{:.0f}".format(v), ha="center", fontsize=10)
+                    ax.text(xx, v + (e if len(a.seeds) > 1 else 0) + 1.2, "{:.0f}".format(v), ha="center", fontsize=10)
         ax.set_xticks(x, ["A→h (easy)", "D→0 (medium)", "O→0 (hard)"])
         ax.set_title(split_name, loc="left", fontsize=14)
         ax.set_ylim(0, 105)
-    axes[0].set_ylabel("Source-letter recall, full test (%)")
+    axes[0].set_ylabel("Source-letter recall, full test (%)" + (" — mean ± std over seeds" if len(a.seeds) > 1 else ""))
     axes[0].legend(loc="upper center", bbox_to_anchor=(1.05, -0.12), ncol=4)
     fig.savefig(os.path.join(a.out, "p1_labelflip_recall.png"), bbox_inches="tight")
     plt.close(fig)
@@ -182,9 +213,13 @@ def charts(a, rows):
     for ax, (split, split_name) in zip(axes, SPLITS):
         for k, col, lab, ls in [("none", GOLD, "Backdoor, no defense", "-"), ("pca", "#4C6A8C", "Backdoor + PCA (per round)", "-"),
                                 ("pca_sticky", NAVY, "Backdoor + PCA (sticky)", "--")]:
-            d = load(a.res, split, "backdoor", k, seed)
-            if d:
-                ax.plot(d["history"]["round"], d["history"]["asr"], color=col, lw=2, ls=ls, label=lab)
+            curves = [d["history"]["asr"] for d in (load(a.res, split, "backdoor", k, s) for s in a.seeds) if d]
+            if curves:
+                c = np.array(curves)
+                rounds = np.arange(1, c.shape[1] + 1)
+                ax.plot(rounds, c.mean(0), color=col, lw=2, ls=ls, label=lab)
+                if len(curves) > 1:
+                    ax.fill_between(rounds, c.min(0), c.max(0), color=col, alpha=0.15, lw=0)
         ax.set_title(split_name, loc="left", fontsize=14)
         ax.set_xlabel("Communication round")
         ax.set_ylim(-2, 102)
