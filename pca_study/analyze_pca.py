@@ -110,7 +110,7 @@ def main():
                          "asr_full": clean["full_test"].get("asr", clean_asr_full(a.res, split, seed)),
                          "clean_pca_false_alarm_rounds": fa})
             for pair, name in ATTACKS:
-                for defense in ("none", "pca"):
+                for defense in ("none", "pca", "pca_sticky"):
                     d = load(a.res, split, pair, defense, seed)
                     if d is None:
                         continue
@@ -133,10 +133,10 @@ def main():
     f = lambda v, n=1: "—" if v is None else ("{:.%df}" % n).format(v)
     for r in rows:
         lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
-            r["split"], r["attack"], "PCA" if r["defense"] == "pca" else "none", f(r["acc_full"], 2),
+            r["split"], r["attack"], {"pca": "PCA (per round)", "pca_sticky": "PCA (sticky)"}.get(r["defense"], "none"), f(r["acc_full"], 2),
             f(r.get("source_recall_full")), f(r.get("to_target_full")), f(r.get("asr_full"), 2),
             r.get("first_round_both_excluded") or ("—" if r["defense"] == "none" else "never"),
-            r.get("honest_client_rounds_excluded", "—") if r["defense"] == "pca" else "—"))
+            r.get("honest_client_rounds_excluded", "—") if r["defense"] != "none" else "—"))
     open(os.path.join(a.out, "summary_table.md"), "w").write("\n".join(lines) + "\n")
     print("\n".join(lines))
 
@@ -156,33 +156,35 @@ def charts(a, rows):
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.8), sharey=True)
     for ax, (split, split_name) in zip(axes, SPLITS):
         x = np.arange(3)
-        vals = {k: [] for k in ("clean", "none", "pca")}
+        vals = {k: [] for k in ("clean", "none", "pca", "pca_sticky")}
         for pair, _ in ATTACKS[:3]:
-            for k in ("none", "pca"):
+            for k in ("none", "pca", "pca_sticky"):
                 r = next((r for r in rows if r["split"] == split_name and r["seed"] == seed and r["attack"].startswith("Label") and pair[0] + "→" in r["attack"] and r["defense"] == k), None)
                 vals[k].append(r["source_recall_full"] if r else np.nan)
                 if k == "none":
                     vals["clean"].append(r["clean_source_recall_full"] if r else np.nan)
-        for i, (k, col, lab) in enumerate([("clean", GRAY, "No attack"), ("none", GOLD, "Attack, no defense"), ("pca", NAVY, "Attack + PCA")]):
-            ax.bar(x + (i - 1) * 0.27, vals[k], 0.25, color=col, label=lab)
-            for xx, v in zip(x + (i - 1) * 0.27, vals[k]):
+        for i, (k, col, lab) in enumerate([("clean", GRAY, "No attack"), ("none", GOLD, "Attack, no defense"),
+                                           ("pca", "#4C6A8C", "Attack + PCA (per round)"), ("pca_sticky", NAVY, "Attack + PCA (sticky)")]):
+            ax.bar(x + (i - 1.5) * 0.21, vals[k], 0.19, color=col, label=lab)
+            for xx, v in zip(x + (i - 1.5) * 0.21, vals[k]):
                 if not np.isnan(v):
                     ax.text(xx, v + 1.2, "{:.0f}".format(v), ha="center", fontsize=10)
         ax.set_xticks(x, ["A→h (easy)", "D→0 (medium)", "O→0 (hard)"])
         ax.set_title(split_name, loc="left", fontsize=14)
         ax.set_ylim(0, 105)
     axes[0].set_ylabel("Source-letter recall, full test (%)")
-    axes[0].legend(loc="upper center", bbox_to_anchor=(1.05, -0.12), ncol=3)
+    axes[0].legend(loc="upper center", bbox_to_anchor=(1.05, -0.12), ncol=4)
     fig.savefig(os.path.join(a.out, "p1_labelflip_recall.png"), bbox_inches="tight")
     plt.close(fig)
 
     # 2. backdoor ASR over rounds
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.5), sharey=True)
     for ax, (split, split_name) in zip(axes, SPLITS):
-        for k, col, lab in [("none", GOLD, "Backdoor, no defense"), ("pca", NAVY, "Backdoor + PCA")]:
+        for k, col, lab, ls in [("none", GOLD, "Backdoor, no defense", "-"), ("pca", "#4C6A8C", "Backdoor + PCA (per round)", "-"),
+                                ("pca_sticky", NAVY, "Backdoor + PCA (sticky)", "--")]:
             d = load(a.res, split, "backdoor", k, seed)
             if d:
-                ax.plot(d["history"]["round"], d["history"]["asr"], color=col, lw=2, label=lab)
+                ax.plot(d["history"]["round"], d["history"]["asr"], color=col, lw=2, ls=ls, label=lab)
         ax.set_title(split_name, loc="left", fontsize=14)
         ax.set_xlabel("Communication round")
         ax.set_ylim(-2, 102)

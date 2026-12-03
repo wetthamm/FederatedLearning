@@ -21,7 +21,9 @@ New in this study:
   * the backdoor notebook's backdoor: 20% of the malicious clients' non-'A' images get a
     2x2 corner trigger and the label 'A'. ASR is measured on the 4,946 triggered non-'A'
     test images, as in that notebook;
-* defense: the PCA defense (Tolpegin et al., Algorithm 1) used online, at the server. Each
+* defenses: "pca" excludes the flagged group for that round only; "pca_sticky" excludes a
+  client for the rest of training once it has been flagged.
+* defense details: the PCA defense (Tolpegin et al., Algorithm 1) used online, at the server. Each
   round, before aggregation:
   1. take every client's update to the source class's output weights (the fc2 row,
      128 numbers);
@@ -210,6 +212,7 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
     hist = {k: [] for k in ("round", "lr", "loss", "accuracy", "asr", "source_recall", "to_target", "excluded",
                             "silhouette", "seconds")}
     recall_rows, deltas, pca_log, all_deltas = [], [], [], []
+    banned = set()
     for r in range(num_rounds):
         t0 = time.perf_counter()
         lr = INITIAL_LR * (LR_DECAY ** r)
@@ -227,7 +230,13 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
             deltas.append(np.stack([(m.state_dict()["fc2.weight"][watch] - global_row).numpy() for m in client_models]))
             stats = pca_rule(np.array(deltas), theta)
             pca_log.append(stats)
-        excluded = stats["flagged"] if (defense == "pca" and watch is not None) else []
+        if defense == "pca" and watch is not None:
+            excluded = stats["flagged"]
+        elif defense == "pca_sticky" and watch is not None:
+            banned.update(stats["flagged"])   # once flagged, excluded for the rest of training
+            excluded = sorted(banned)
+        else:
+            excluded = []
         keep = [i for i in range(len(client_models)) if i not in excluded]
         model = fedavg(model, [client_models[i] for i in keep], [sizes[i] for i in keep])
 
@@ -271,6 +280,21 @@ def run_job(job):
     path = os.path.join(out_dir, name)
     if os.path.exists(path + ".json"):
         return name + " (skipped, done)"
+    if job["defense"] == "pca_sticky":
+        # Until the first flag, sticky PCA trains exactly like per-round PCA. So if the
+        # per-round run never flagged anyone, the sticky run is identical: reuse it.
+        twin = os.path.join(out_dir, "{}_{}_pca_s{}".format(job["split"], job["pair"], job["seed"]))
+        if os.path.exists(twin + ".json"):
+            t = json.load(open(twin + ".json"))
+            if not any(t["history"]["excluded"]):
+                import shutil
+                t["job"]["defense"] = "pca_sticky"
+                t["note"] = "identical to the per-round PCA run, which never flagged a client"
+                json.dump(t, open(path + ".json", "w"))
+                shutil.copy(twin + ".npz", path + ".npz")
+                if os.path.exists(twin + "_model.pt"):
+                    shutil.copy(twin + "_model.pt", path + "_model.pt")
+                return name + " (copied from the per-round PCA run: no flags)"
     from femnist_hf import prepare
     data = prepare(job.pop("cache"))
     model, hist, recall, conf, deltas, pca_log, all_deltas = run_experiment(
@@ -295,7 +319,7 @@ if __name__ == "__main__":
     p.add_argument("--split", nargs="+", default=["non_iid", "iid"], choices=["non_iid", "iid"])
     p.add_argument("--pair", nargs="+", default=["none", "A-h", "O-0"])
     p.add_argument("--medium", default=None, help="medium pair as SRC-TGT, e.g. S-5 (added to the pair list)")
-    p.add_argument("--defense", nargs="+", default=["none", "pca"], choices=["none", "pca"])
+    p.add_argument("--defense", nargs="+", default=["none", "pca"], choices=["none", "pca", "pca_sticky"])
     p.add_argument("--seeds", nargs="+", type=int, default=[42])
     p.add_argument("--theta", type=float, default=0.80)
     p.add_argument("--rounds", type=int, default=NUM_ROUNDS)
