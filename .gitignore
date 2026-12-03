@@ -121,3 +121,4 @@ logs/
 # PCA study outputs (large caches / logs)
 data/pca_study/
 results_pca_phase*.log
+results_pca/ckpt_*

@@ -188,7 +188,7 @@ def load_split(data, split, source, target, attack="flip"):
 
 
 def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUNDS, rng_compat=True,
-                   monitor_class=None, log=print):
+                   monitor_class=None, log=print, checkpoint=None, checkpoint_every=5):
     """One federated run. pair: (source_char, target_char), "backdoor", or None (clean).
 
     PCA watches the source class's output row for label flipping, the target class's row
@@ -213,7 +213,18 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
                             "silhouette", "seconds")}
     recall_rows, deltas, pca_log, all_deltas = [], [], [], []
     banned = set()
-    for r in range(num_rounds):
+    start = 0
+    if checkpoint and os.path.exists(checkpoint):
+        # Resume exactly: model, logs and every random-number state as they were.
+        ck = torch.load(checkpoint, weights_only=False)
+        model.load_state_dict(ck["model"])
+        hist, recall_rows, deltas, pca_log, all_deltas = ck["hist"], ck["recall_rows"], ck["deltas"], ck["pca_log"], ck["all_deltas"]
+        banned, start = set(ck["banned"]), ck["round"]
+        if pca_log:
+            stats = pca_log[-1]
+        torch.set_rng_state(ck["torch_rng"]); random.setstate(ck["py_rng"]); np.random.set_state(ck["np_rng"])
+        log("resumed {} from round {}".format(os.path.basename(checkpoint), start))
+    for r in range(start, num_rounds):
         t0 = time.perf_counter()
         lr = INITIAL_LR * (LR_DECAY ** r)
         client_models = []
@@ -253,6 +264,12 @@ def run_experiment(data, split, pair, defense, seed, theta, num_rounds=NUM_ROUND
         hist["silhouette"].append(pca_log[-1]["silhouette"] if pca_log else None)
         hist["seconds"].append(time.perf_counter() - t0)
         recall_rows.append(recall)
+        if checkpoint and ((r + 1) % checkpoint_every == 0) and r + 1 < num_rounds:
+            tmp = checkpoint + ".tmp"
+            torch.save({"model": model.state_dict(), "hist": hist, "recall_rows": recall_rows, "deltas": deltas,
+                        "pca_log": pca_log, "all_deltas": all_deltas, "banned": sorted(banned), "round": r + 1,
+                        "torch_rng": torch.get_rng_state(), "py_rng": random.getstate(), "np_rng": np.random.get_state()}, tmp)
+            os.replace(tmp, checkpoint)
         if (r + 1) % 10 == 0 or r == 0:
             log("{} {} {} seed {} | round {:2d} | acc {:.2f}% | ASR {:.2f}%{}{}".format(
                 split, "backdoor" if backdoor else (pair and "{}->{}".format(*pair) or "clean"), defense, seed, r + 1, acc, asr,
@@ -299,7 +316,7 @@ def run_job(job):
     data = prepare(job.pop("cache"))
     model, hist, recall, conf, deltas, pca_log, all_deltas = run_experiment(
         data, job["split"], pair, job["defense"], job["seed"], job["theta"], num_rounds=job["rounds"],
-        monitor_class=job.get("monitor_class"))
+        monitor_class=job.get("monitor_class"), checkpoint=os.path.join(out_dir, "ckpt_" + name + ".pt"))
     full = final_full_test(model, data)
     os.makedirs(out_dir, exist_ok=True)
     np.savez_compressed(path + ".npz", recall_per_round=recall, final_confusion_quick=conf, deltas=deltas, all_deltas=all_deltas,
@@ -309,6 +326,8 @@ def run_job(job):
     json.dump({"job": job, "malicious": MALICIOUS_CLIENTS if pair else [], "history": hist, "pca": pca_log,
                "full_test": {k: v for k, v in full.items() if k != "confusion"} if full else None},
               open(path + ".json", "w"))
+    if os.path.exists(os.path.join(out_dir, "ckpt_" + name + ".pt")):
+        os.remove(os.path.join(out_dir, "ckpt_" + name + ".pt"))
     return name
 
 
